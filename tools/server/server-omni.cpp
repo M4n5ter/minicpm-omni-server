@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <ctime>
 #include <filesystem>
 
 #ifdef _WIN32
@@ -74,6 +75,26 @@ static T json_value(const json & body, const std::string & key, const T & defaul
 
 static void res_ok(httplib::Response & res, const json & data) {
     res.set_content(data.dump(), "application/json");
+}
+
+// Snapshot configuration only. Discovery must not acquire a lease or reset idle time.
+static json model_list(const common_params & params) {
+    json data = json::array();
+    if (!params.model.path.empty()) {
+        std::string id = params.model.name;
+        if (!params.model_alias.empty()) {
+            id = *params.model_alias.begin();
+        } else if (id.empty()) {
+            id = std::filesystem::path(params.model.path).filename().string();
+        }
+        data.push_back({
+            {"id",       id},
+            {"object",   "model"},
+            {"created",  std::time(nullptr)},
+            {"owned_by", "llamacpp"},
+        });
+    }
+    return {{"object", "list"}, {"data", std::move(data)}};
 }
 
 static void res_error(httplib::Response & res, const json & err) {
@@ -306,6 +327,10 @@ int main(int argc, char ** argv) {
         json health = {{"status", "ok"}, {"engine", "comni"}};
         res.set_header("X-Engine", "comni");
         res_ok(res, health);
+    });
+
+    svr.Get("/v1/models", [models = model_list(params)](const httplib::Request &, httplib::Response & res) {
+        res_ok(res, models);
     });
 
     // GET /live — liveness probe with a real criterion. /health always answers

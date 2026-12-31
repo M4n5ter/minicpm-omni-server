@@ -1,5 +1,7 @@
-"""Check GPU lock contention. OMNI_TEST_LOAD=1 also loads local O5 weights."""
+"""Check discovery and GPU lock contention. OMNI_TEST_LOAD=1 also loads local O5 weights."""
+from contextlib import ExitStack
 import fcntl
+import json
 import os
 from pathlib import Path
 import signal
@@ -18,12 +20,11 @@ def run():
         port = sock.getsockname()[1]
         sock.close()
         real = os.environ.get('OMNI_TEST_LOAD') == '1'
-        path = Path(os.environ.get('OMNI_GPU_LOCK',ROOT.parent/'strata/gpu.lock')) if real else Path(work)/'gpu.lock'
-        with path.open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        path = Path(os.environ.get('OMNI_GPU_LOCK', ROOT.parent / 'strata/gpu.lock')) if real else Path(work) / 'gpu.lock'
+        with ExitStack() as stack:
             server = subprocess.Popen(
                 [str(ROOT / 'start.command'), '--port', str(port), '--sleep-idle-seconds', '2'],
-                env=dict(os.environ, OMNI_GPU_LOCK=str(path)))
+                env=dict(os.environ, OMNI_GPU_LOCK=str(path), LLAMA_ARG_ALIAS=""))
             try:
                 url = f'http://127.0.0.1:{port}/health'
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -37,6 +38,26 @@ def run():
                         time.sleep(.1)
                 else:
                     raise TimeoutError('listener did not become ready')
+
+                def models():
+                    with opener.open(f'http://127.0.0.1:{port}/v1/models', timeout=2) as response:
+                        assert response.status == 200
+                        assert response.headers.get_content_type() == 'application/json'
+                        return json.load(response)
+
+                listing = models()
+                if not real:
+                    assert not path.exists(), 'model discovery opened the GPU lock'
+                lock = stack.enter_context(path.open('a'))
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                assert models() == listing
+                assert listing['object'] == 'list'
+                model, = listing['data']
+                assert model['id'] == 'MiniCPM-o-5.5'
+                assert model['object'] == 'model'
+                assert isinstance(model['created'], int) and model['created'] > 0
+                assert model['owned_by'] == 'llamacpp'
+
                 def session(expected):
                     subprocess.run(['node', '--input-type=module', '-e', """
                         import assert from 'node:assert/strict';
@@ -78,10 +99,14 @@ def run():
                             pass
                         else:
                             raise AssertionError('lock lost before timeout')
-                        time.sleep(3)
+                        # Repeated discovery must not extend the two-second idle timeout.
+                        for _ in range(6):
+                            assert models() == listing
+                            time.sleep(.5)
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         with opener.open(url, timeout=2) as response:
                             assert response.status == 200
+                        assert models() == listing
                         session('gpu_busy')
             finally:
                 if server.poll() is None:

@@ -124,6 +124,18 @@ The default `--sleep-idle-seconds 300` starts counting after the last session fi
 
 The process keeps listening while the model sleeps. The next WebSocket `session.init` acquires the lock and loads a fresh model. Wait for `session.created` before sending input. The first FC session after unload rebuilds its static header cache. A POSIX binary launched directly uses the shared lock when `OMNI_GPU_LOCK` specifies a file. If another owner holds the lock, the new session closes with `gpu_busy`. The listener remains available.
 
+### Model discovery
+
+`GET /v1/models` returns an OpenAI-compatible list of the configured model. The list is fixed at startup and remains available while the model sleeps. Queries never load weights, acquire the GPU lock or extend the idle timeout. The `created` timestamp is the time the entry was registered at startup.
+
+```sh
+curl http://127.0.0.1:19095/v1/models
+```
+
+The launcher advertises `MiniCPM-o-5.5` by default. Use `./start.command --alias my-model` to change the ID. The standalone binary uses the first configured alias, then the model name or local filename. Without a configured model it returns an empty list.
+
+For realtime clients, use the native `ws://127.0.0.1:19095/backend` WebSocket. Model discovery does not imply support for `/v1/realtime` or `/v1/chat/completions`.
+
 ## Run
 
 Point `-m` at the MiniCPM-o 5.5 GGUF model (or LES-repacked LCO GGUF). Sibling component directories (`audio/`, `vision/`, `tts/`, `token2wav-gguf/`) are resolved automatically from the model directory.
