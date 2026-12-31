@@ -4,6 +4,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -1106,7 +1107,7 @@ static omni_context * create_session_octx(common_params & params, const ParsedSe
         apply_o5_duplex_defaults(p, shared_octx, init);
         apply_session_config(shared_octx, init);
         rebuild_session_sampler(shared_octx, p);
-        if (shared_octx->version == omni::OmniVersion::O5 && duplex_mode && init.ref_audio_b64.empty()) {
+        if (shared_octx->version == omni::OmniVersion::O5 && duplex_mode && !fc_mode && init.ref_audio_b64.empty()) {
             shared_octx->ref_audio_path = o5_default_ref_audio_path();
         }
         LOG_INF("create_session_octx: reused shared octx, duplex=%d, fc=%d, output_dir=%s\n",
@@ -1139,7 +1140,7 @@ static omni_context * create_session_octx(common_params & params, const ParsedSe
     apply_o5_duplex_defaults(p, octx, init);
     apply_session_config(octx, init);
     rebuild_session_sampler(octx, p);
-    if (octx->version == omni::OmniVersion::O5 && duplex_mode && init.ref_audio_b64.empty()) {
+    if (octx->version == omni::OmniVersion::O5 && duplex_mode && !fc_mode && init.ref_audio_b64.empty()) {
         octx->ref_audio_path = o5_default_ref_audio_path();
     }
 
@@ -1455,8 +1456,7 @@ struct FcMetricsState {
 };
 
 // session.init audio: {"source":"base64","format":"wav","data":"..."}.
-// The bytes are a complete WAV container; write them verbatim and let the
-// APM loader decode them.
+// The APM loader decodes the complete WAV container in memory.
 static std::string fc_extract_wav_b64(const json & value) {
     if (value.is_object()) {
         for (const char * key : {"data", "base64", "audio_base64"}) {
@@ -1470,22 +1470,7 @@ static std::string fc_extract_wav_b64(const json & value) {
     return "";
 }
 
-static std::string fc_write_wav_file(const std::string & b64,
-                                     const std::string & temp_dir, int counter) {
-    if (b64.empty()) {
-        return "";
-    }
-    const auto raw = b64_decode(b64);
-    if (raw.empty()) {
-        return "";
-    }
-    return TempMediaFiles::write_temp_file(
-        temp_dir, "fc_system_audio_", "." + std::to_string(counter) + ".wav",
-        raw.data(), raw.size());
-}
-
 static bool fc_build_system_segments(const ParsedSessionInit & init,
-                                     const std::string & temp_dir, int & counter,
                                      std::vector<omni_context::FcSystemSegment> & out,
                                      std::string & error) {
     out.clear();
@@ -1519,8 +1504,8 @@ static bool fc_build_system_segments(const ParsedSessionInit & init,
             const std::string b64 = segment.contains("audio")
                 ? fc_extract_wav_b64(segment.at("audio"))
                 : "";
-            part.audio_path = fc_write_wav_file(b64, temp_dir, counter++);
-            if (part.audio_path.empty()) {
+            part.wav = b64_decode(b64);
+            if (part.wav.empty()) {
                 error = "system audio segment: failed to decode the WAV payload";
                 return false;
             }
@@ -1537,10 +1522,12 @@ static std::string fc_tools_json(const ParsedSessionInit & init) {
     if (!init.system.is_object() || !init.system.contains("tools")) {
         return "";
     }
-    const auto & tools = init.system.at("tools");
+    nlohmann::json tools = init.system.at("tools");
     if (!tools.is_array() || tools.empty()) {
         return "";
     }
+    // Canonicalize the prompt itself as well as its cache key.
+    std::sort(tools.begin(), tools.end());
     return tools.dump(-1, ' ', /*ensure_ascii*/ false);
 }
 
@@ -1972,6 +1959,9 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
         remove_session_output_dir(session_output_dir);
     });
 
+    const char * dump = std::getenv("OMNI_DUMP_DUPLEX_MEDIA");
+    octx->dump_duplex_media = !octx->duplex_mode || (dump && std::strcmp(dump, "1") == 0);
+
     // Full-duplex requires index=0 prefill before the first frame. This
     // initializes the system prompt and starts the duplex encoder/LLM pipeline.
     double init_prefill_ms = 0.0;
@@ -1982,17 +1972,10 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
         if (parsed_init.fc_duplex) {
             std::vector<omni_context::FcSystemSegment> segments;
             std::string fc_error;
-            int counter = msg_counter;
-            if (!fc_build_system_segments(parsed_init, temp_dir, counter, segments, fc_error)) {
+            if (!fc_build_system_segments(parsed_init, segments, fc_error)) {
                 LOG_ERR("WS /backend: FC system content invalid: %s\n", fc_error.c_str());
                 fail_fast(session_id, "system_content_error");
                 return;
-            }
-            msg_counter = counter;
-            for (const auto & segment : segments) {
-                if (segment.audio && !segment.audio_path.empty()) {
-                    retained_media_files.push_back(segment.audio_path);
-                }
             }
             if (!parsed_init.tts_prompt_audio_b64.empty()) {
                 LOG_WRN("WS /backend: tts_prompt_audio is accepted but the native O5 "
@@ -2083,7 +2066,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
     // Send session.created
     {
         json created = make_session_created(session_id, parsed_init.mode,
-                                            make_runtime_metrics(octx));
+                                            make_runtime_metrics(octx, init_prefill_ms));
         if (parsed_init.fc_duplex) {
             // protocol_version and the model generation are separate axes; the
             // latter is resolved from the GGUF.
@@ -2247,6 +2230,38 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
     std::string close_reason = "client_disconnected";
     int response_seq = 0;
     int duplex_unit_seq = 0; // committed duplex frames, i.e. the next frame's unit_index
+    // The encoder owns these buffers until the asynchronous prefill finishes.
+    auto prepare_frame = [&](const ParsedInput & input, int index, OmniDuplexFrame & frame) {
+        frame.max_slice_nums = input.max_slice_nums;
+        if (frame.max_slice_nums < 1 && session_max_slice >= 1 && octx->version == omni::OmniVersion::O5) {
+            frame.max_slice_nums = session_max_slice;
+        }
+        const bool legacy = octx->version != omni::OmniVersion::O5;
+        const auto & dir = legacy ? temp_dir : session_output_dir;
+        if (!input.audio_b64.empty()) {
+            if (legacy || octx->dump_duplex_media) {
+                frame.aud_fname = TempMediaFiles::write_audio_wav(input.audio_b64, dir, index);
+                if (frame.aud_fname.empty()) return "audio_decode_failed";
+                if (legacy) retained_media_files.push_back(frame.aud_fname);
+            } else {
+                frame.pcm = std::make_shared<std::vector<float>>(b64_to_float32_pcm(input.audio_b64));
+                if (frame.pcm->empty()) return "audio_decode_failed";
+            }
+        }
+        if (!input.video_frames_b64.empty()) {
+            const auto & picture = input.video_frames_b64.front();
+            if (legacy || octx->dump_duplex_media) {
+                frame.img_fname = TempMediaFiles::write_image_jpeg(picture, dir, index);
+                if (frame.img_fname.empty()) return "video_decode_failed";
+                if (legacy) retained_media_files.push_back(frame.img_fname);
+            } else {
+                frame.image_bytes = std::make_shared<std::vector<uint8_t>>(b64_decode(picture));
+                if (frame.image_bytes->empty()) return "video_decode_failed";
+            }
+        }
+        return "";
+    };
+
     std::map<std::string, std::string> fc_tool_deltas;  // tool_call_id -> accumulated deltas
 
     while (true) {
@@ -2396,25 +2411,10 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
 
             stamp_input(); // frame queued: /live can tell idle from stalled
             const int input_index = ++msg_counter;
-            std::string audio_path = TempMediaFiles::write_audio_wav(
-                parsed_input.audio_b64, temp_dir, input_index);
-            if (audio_path.empty()) {
-                fail_fast(session_id, "audio_decode_failed");
+            OmniDuplexFrame frame;
+            if (const char * error = prepare_frame(parsed_input, input_index, frame); *error) {
+                fail_fast(session_id, error);
                 return;
-            }
-            std::string image_path;
-            if (n_frames == 1) {
-                image_path = TempMediaFiles::write_image_jpeg(
-                    parsed_input.video_frames_b64[0], temp_dir, input_index);
-                if (image_path.empty()) {
-                    fs::remove(audio_path);
-                    fail_fast(session_id, "video_decode_failed");
-                    return;
-                }
-            }
-            retained_media_files.push_back(audio_path);
-            if (!image_path.empty()) {
-                retained_media_files.push_back(image_path);
             }
 
             const std::string input_id = parsed_input.input_id.empty()
@@ -2426,11 +2426,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             const double queue_wait_ms = elapsed_ms(t_request_start, t_prefill_start);
             {
                 std::lock_guard<std::mutex> lock(octx_mutex);
-                int max_slice = parsed_input.max_slice_nums;
-                if (max_slice < 1 && session_max_slice >= 1) {
-                    max_slice = session_max_slice;
-                }
-                if (!stream_prefill(octx, audio_path, image_path, input_index, max_slice)) {
+                octx->force_listen_next.store(parsed_input.force_listen);
+                if (!omni_duplex_prefill(octx, frame, input_index)) {
                     close_reason = "prefill_failed";
                     goto cleanup;
                 }
@@ -2438,7 +2435,6 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             const auto t_prefill_end = std::chrono::steady_clock::now();
             const double prefill_ms = elapsed_ms(t_prefill_start, t_prefill_end);
             stamp_progress(); // prefill finished
-            const int fc_unit_index = octx->fc_unit_index;
 
             // The dedicated FC writer streams events while this handler waits for
             // both segments. Only a successful non-spoken decode commits the unit.
@@ -2482,7 +2478,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                 return;
             }
             {
-                // Per-Unit metrics event on the FC realtime stream.
+                // The LLM thread assigns this index during prefill, not at submission.
+                const int fc_unit_index = octx->fc_unit_index;
                 const int steps = octx->fc_last_non_spoken_steps.load(std::memory_order_relaxed);
                 json m;
                 m["type"] = "response.unit.metrics";
@@ -2831,7 +2828,6 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             }
 
             stamp_input(); // frame queued: /live can tell idle from stalled
-            TempMediaFiles tmp_files;
             int input_index = ++msg_counter;
             double prefill_ms = 0.0;
             int turn_vision_slices = parsed_input.video_frames_b64.empty() ? 0 : 1;
@@ -2854,40 +2850,21 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                 return ev;
             };
 
-            // Write audio to temp WAV
-            if (!parsed_input.audio_b64.empty()) {
-                tmp_files.audio_path = TempMediaFiles::write_audio_wav(
-                    parsed_input.audio_b64, temp_dir, input_index);
+            OmniDuplexFrame frame;
+            if (const char * error = prepare_frame(parsed_input, input_index, frame); *error) {
+                fail_fast(session_id, error);
+                return;
             }
-
-            // Write first video frame to temp image
-            if (!parsed_input.video_frames_b64.empty()) {
-                tmp_files.image_path = TempMediaFiles::write_image_jpeg(
-                    parsed_input.video_frames_b64[0], temp_dir, input_index);
-            }
-
-            // Prefill
             {
-                int max_slice = parsed_input.max_slice_nums;
-                if (octx->version == omni::OmniVersion::O5 && max_slice < 1 && session_max_slice >= 1) {
-                    max_slice = session_max_slice;
-                }
                 const auto t_prefill_start = std::chrono::steady_clock::now();
                 std::lock_guard<std::mutex> lock(octx_mutex);
-                if (!stream_prefill(octx, tmp_files.audio_path, tmp_files.image_path,
-                                    input_index, max_slice)) {
-                    tmp_files.cleanup();
+                if (!omni_duplex_prefill(octx, frame, input_index)) {
                     close_reason = "prefill_failed";
                     goto cleanup;
                 }
                 prefill_ms = elapsed_ms(t_prefill_start);
             }
-            stamp_progress(); // prefill finished
-
-            if (!tmp_files.audio_path.empty()) retained_media_files.push_back(tmp_files.audio_path);
-            if (!tmp_files.image_path.empty()) retained_media_files.push_back(tmp_files.image_path);
-            tmp_files.audio_path.clear();
-            tmp_files.image_path.clear();
+            stamp_progress();
 
             // force_listen: caller forces this frame to LISTEN. It still goes
             // through stream_decode: the duplex LLM thread pairs every prefill

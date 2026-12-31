@@ -11672,7 +11672,7 @@ static void t2w_thread_func_o5(omni_context * ctx) {
                 ctx->audio_output_cb && unit_pcm.size() == 24000) {
                 ctx->audio_output_unit_index.store(event->unit_index);
                 ctx->audio_output_cb(unit_pcm.data(), unit_pcm.size(), 24000, false);
-                pcm_sent = true; // retain PCM for the ordinary per-unit WAV
+                pcm_sent = true;
                 print_with_timestamp("[speech] early PCM unit=%d\n", event->unit_index);
             }
             if (boundary) {
@@ -11706,7 +11706,7 @@ static void t2w_thread_func_o5(omni_context * ctx) {
                     dir += suffix;
                 }
                 dir += "/tts_wav";
-                if (!ctx->duplex_unit_cb && !unit_pcm.empty() && cross_platform_mkdir_p(dir)) {
+                if (ctx->dump_duplex_media && !ctx->duplex_unit_cb && !unit_pcm.empty() && cross_platform_mkdir_p(dir)) {
                     const int base = ctx->duplex_mode && event->round_idx < 0
                             ? ctx->wav_turn_base.load() : std::max(0, event->round_idx) * 1000;
                     auto path = dir + "/wav_" + std::to_string(base + wav_index++) + ".wav";
@@ -13367,7 +13367,13 @@ static bool duplex_decode_spoken_fc_o5(omni_context * ctx_omni, common_params * 
         if (!ctx_omni->fc_protocol_error.empty()) return false;
 
         llama_token id = -1;
-        if (!fc_next_token(ctx_omni, params, id, "ai_spoken_slot")) {
+        if (j == 0 && ctx_omni->force_listen_next.exchange(false)) {
+            if (!fc_sync_history(ctx_omni)) return false;
+            ctx_omni->fc_fsm->interrupt_spoken_turn();
+            ctx_omni->current_turn_ended = true;
+            id = omni::fc::token_id(ctx_omni->fc_token_ids, omni::fc::Sym::Listen);
+            ctx_omni->duplex_generated_tokens.push_back(id);
+        } else if (!fc_next_token(ctx_omni, params, id, "ai_spoken_slot")) {
             return false;
         }
         sampled.push_back(id);
@@ -14690,6 +14696,11 @@ static bool duplex_prefill(omni_context * ctx_omni,
     return true;
 }
 
+bool omni_duplex_prefill(omni_context * ctx, const OmniDuplexFrame & frame, int index) {
+    return duplex_prefill(ctx, frame.aud_fname, frame.img_fname, index, frame.max_slice_nums,
+                           frame.pcm, frame.image_bytes, frame.decoded_image);
+}
+
 static bool duplex_decode_impl(omni_context * ctx_omni,
                                const std::string & debug_dir,
                                int round_idx,
@@ -14753,6 +14764,152 @@ static bool duplex_submit_non_spoken_decode(omni_context * ctx_omni,
 // ============================================================================
 // ===== END DUPLEX PIPELINE ==================================================
 // ============================================================================
+
+static bool fc_prefill_system(omni_context * ctx_omni) {
+    auto & cache = ctx_omni->fc_prefix;
+    auto * llm = ctx_omni->ctx_llama;
+    // Frame each field so segment boundaries and binary WAV payloads are unambiguous.
+    std::string key;
+    auto append = [&](const void * data, size_t size) {
+        key.append(reinterpret_cast<const char *>(&size), sizeof(size));
+        if (size) key.append(static_cast<const char *>(data), size);
+    };
+    const auto * model = llama_get_model(llm);
+    append(&model, sizeof(model));
+    const auto & tools = ctx_omni->fc_system_tools_block;
+    append(tools.data(), tools.size());
+    for (const auto & part : ctx_omni->fc_system_segments) {
+        key.push_back(part.audio ? 'a' : 't');
+        if (part.audio) append(part.wav.data(), part.wav.size());
+        else append(part.text.data(), part.text.size());
+    }
+    const size_t hash = std::hash<std::string>{}(key);
+    if (cache.hash == hash && cache.key == key) {
+        const auto & bytes = cache.state;
+        if (llama_state_seq_set_data(llm, bytes.data(), bytes.size(), 0) != bytes.size() ||
+            llama_memory_seq_pos_max(llama_get_memory(llm), 0) != cache.n_past - 1) {
+            LOG_ERR("O5 FC: prefix restore failed\n");
+            return false;
+        }
+        ctx_omni->n_past = cache.n_past;
+        // Rebuild the fresh session's feeder/FSM from protocol IDs only, no model eval.
+        ctx_omni->fc_history = cache.history;
+        if (!fc_sync_history(ctx_omni)) return false;
+        LOG_INF("O5 FC: prefix hit n_past=%d state=%zu\n", cache.n_past, bytes.size());
+        return true;
+    }
+
+    cache = {};
+    bool ok = true;
+    auto feed_sym = [&](omni::fc::Sym sym) {
+        if (!ok) return;
+        const int32_t id = omni::fc::token_id(ctx_omni->fc_token_ids, sym);
+        if (id < 0) {
+            fc_set_protocol_error(ctx_omni, "unresolved_protocol_token",
+                                  std::string("unresolved protocol token: ")
+                                      + omni::fc::symbol_name(sym),
+                                  /*model_side=*/false);
+            LOG_ERR("O5 FC: %s\n", ctx_omni->fc_protocol_error.c_str());
+            ok = false;
+            return;
+        }
+        if (!fc_eval_token(ctx_omni, ctx_omni->params, id)) {
+            ok = false;
+        }
+    };
+
+    feed_sym(omni::fc::Sym::ImStart);
+    std::vector<int32_t> text_run;
+    auto flush_text_run = [&]() -> bool {
+        if (text_run.empty()) {
+            return true;
+        }
+        if (std::getenv("OMNI_FC_TRACE")) {
+            fprintf(stderr, "[fc-sys] flush %zu tokens (n_batch=%d)\n",
+                    text_run.size(), ctx_omni->params->n_batch);
+            fflush(stderr);
+        }
+        std::vector<llama_token> toks(text_run.begin(), text_run.end());
+        if (!eval_tokens(ctx_omni, ctx_omni->params, toks, ctx_omni->params->n_batch,
+                         &ctx_omni->n_past)) {
+            LOG_ERR("O5 FC: eval_tokens failed for %zu text tokens\n", text_run.size());
+            return false;
+        }
+        ctx_omni->fc_history.insert(ctx_omni->fc_history.end(),
+                                   text_run.begin(), text_run.end());
+        text_run.clear();
+        return true;
+    };
+    auto append_text = [&](const std::string & text) -> bool {
+        std::vector<int32_t> ids;
+        std::string error;
+        const omni::fc::FcTokenizeFn tokenize = [ctx_omni](const std::string & piece,
+                                                           std::vector<int32_t> & out) {
+            return fc_tokenize_ordinary(ctx_omni, piece, out);
+        };
+        if (!omni::fc::fc_encode_ordinary_text(ctx_omni->fc_token_ids, tokenize, text,
+                                               ids, error)) {
+            LOG_ERR("O5 FC: failed to encode ordinary text: %s\n", error.c_str());
+            return false;
+        }
+        text_run.insert(text_run.end(), ids.begin(), ids.end());
+        if (text_run.size() >= 1024) {
+            return flush_text_run();
+        }
+        return true;
+    };
+    if (ok) {
+        ok = append_text("system\n");
+    }
+    for (const auto & segment : ctx_omni->fc_system_segments) {
+        if (!ok) break;
+        if (!segment.audio) {
+            ok = append_text(segment.text);
+            continue;
+        }
+        ok = ok && flush_text_run();
+        feed_sym(omni::fc::Sym::AudioStart);
+        std::vector<float> pcm, embed;
+        int n_audio = -1;
+        if (audition_decode_audio(segment.wav.data(), segment.wav.size(), pcm)) {
+            n_audio = audition_offline_encode_chunked(
+                ctx_omni->ctx_audio, ctx_omni->params->cpuparams.n_threads,
+                pcm.data(), pcm.size(), embed);
+        }
+        if (n_audio > 0) {
+            ok = ok && prefill_with_emb(ctx_omni, ctx_omni->params, embed.data(), n_audio,
+                                       ctx_omni->params->n_batch, &ctx_omni->n_past);
+        } else {
+            LOG_ERR("O5 FC: failed to encode system audio segment\n");
+            ok = false;
+        }
+        feed_sym(omni::fc::Sym::AudioEnd);
+    }
+    ok = ok && flush_text_run();
+    if (ok && !ctx_omni->fc_system_tools_block.empty()) {
+        ok = append_text(ctx_omni->fc_system_tools_block) && flush_text_run();
+    }
+    feed_sym(omni::fc::Sym::ImEnd);
+
+    if (!ok) return false;
+
+    // Full sequence API includes both attention KV and recurrent layers on O5.
+    const size_t size = llama_state_seq_get_size(llm, 0);
+    omni_mem_mark("fc_prefix_before_capture");
+    cache.state.resize(size);
+    if (!size || llama_state_seq_get_data(llm, cache.state.data(), size, 0) != size) {
+        LOG_ERR("O5 FC: prefix capture failed\n");
+        return false;
+    }
+    cache.n_past = ctx_omni->n_past;
+    cache.history = ctx_omni->fc_history;
+    cache.key = std::move(key);
+    cache.hash = hash;
+    omni_mem_mark("fc_prefix_after_capture");
+    LOG_INF("O5 FC: prefix miss n_past=%d state=%zu key=%zu history=%zu\n",
+            cache.n_past, size, cache.key.size(), cache.history.size() * sizeof(int32_t));
+    return true;
+}
 
 bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::string img_fname, int index, int max_slice_nums, std::string text) {
 
@@ -14846,117 +15003,17 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
         //   <|audio_end|><|im_end|>
         
         if (ctx_omni->duplex_mode && ctx_omni->fc_mode) {
-            bool ok = true;
-            auto feed_sym = [&](omni::fc::Sym sym) {
-                if (!ok) return;
-                const int32_t id = omni::fc::token_id(ctx_omni->fc_token_ids, sym);
-                if (id < 0) {
-                    fc_set_protocol_error(ctx_omni, "unresolved_protocol_token",
-                                          std::string("unresolved protocol token: ")
-                                              + omni::fc::symbol_name(sym),
-                                          /*model_side=*/false);
-                    LOG_ERR("O5 FC: %s\n", ctx_omni->fc_protocol_error.c_str());
-                    ok = false;
-                    return;
-                }
-                if (!fc_eval_token(ctx_omni, ctx_omni->params, id)) {
-                    ok = false;
-                }
-            };
-
-            feed_sym(omni::fc::Sym::ImStart);
-            std::vector<int32_t> text_run;
-            auto flush_text_run = [&]() -> bool {
-                if (text_run.empty()) {
-                    return true;
-                }
-                if (std::getenv("OMNI_FC_TRACE")) {
-                    fprintf(stderr, "[fc-sys] flush %zu tokens (n_batch=%d)\n",
-                            text_run.size(), ctx_omni->params->n_batch);
-                    fflush(stderr);
-                }
-                std::vector<llama_token> toks(text_run.begin(), text_run.end());
-                if (!eval_tokens(ctx_omni, ctx_omni->params, toks, ctx_omni->params->n_batch,
-                                 &ctx_omni->n_past)) {
-                    LOG_ERR("O5 FC: eval_tokens failed for %zu text tokens\n", text_run.size());
-                    return false;
-                }
-                ctx_omni->fc_history.insert(ctx_omni->fc_history.end(),
-                                           text_run.begin(), text_run.end());
-                text_run.clear();
-                return true;
-            };
-            auto append_text = [&](const std::string & text) -> bool {
-                std::vector<int32_t> ids;
-                std::string error;
-                const omni::fc::FcTokenizeFn tokenize = [ctx_omni](const std::string & piece,
-                                                                   std::vector<int32_t> & out) {
-                    return fc_tokenize_ordinary(ctx_omni, piece, out);
-                };
-                if (!omni::fc::fc_encode_ordinary_text(ctx_omni->fc_token_ids, tokenize, text,
-                                                       ids, error)) {
-                    LOG_ERR("O5 FC: failed to encode ordinary text: %s\n", error.c_str());
-                    return false;
-                }
-                text_run.insert(text_run.end(), ids.begin(), ids.end());
-                if (text_run.size() >= 1024) {
-                    return flush_text_run();
-                }
-                return true;
-            };
-            if (ok) {
-                ok = append_text("system\n");
-            }
-            for (const auto & segment : ctx_omni->fc_system_segments) {
-                if (!ok) break;
-                if (!segment.audio) {
-                    ok = append_text(segment.text);
-                    continue;
-                }
-                ok = ok && flush_text_run();
-                feed_sym(omni::fc::Sym::AudioStart);
-                std::vector<uint8_t> bytes;
-                std::vector<float>   pcm, embed;
-                int n_audio = -1;
-                if (audition_read_binary_file(segment.audio_path.c_str(), &bytes) &&
-                    audition_decode_audio(bytes.data(), bytes.size(), pcm)) {
-                    n_audio = audition_offline_encode_chunked(
-                        ctx_omni->ctx_audio, ctx_omni->params->cpuparams.n_threads,
-                        pcm.data(), pcm.size(), embed);
-                }
-                if (n_audio > 0) {
-                    prefill_with_emb(ctx_omni, ctx_omni->params, embed.data(), n_audio,
-                                     ctx_omni->params->n_batch, &ctx_omni->n_past);
-                } else {
-                    LOG_ERR("O5 FC: failed to encode system audio segment %s\n",
-                            segment.audio_path.c_str());
-                    ok = false;
-                }
-                feed_sym(omni::fc::Sym::AudioEnd);
-            }
-            ok = ok && flush_text_run();
-            if (ok && !ctx_omni->fc_system_tools_block.empty()) {
-                ok = append_text(ctx_omni->fc_system_tools_block) && flush_text_run();
-            }
-            feed_sym(omni::fc::Sym::ImEnd);
-
+            if (!fc_prefill_system(ctx_omni)) return false;
             audition_stream_reset(ctx_omni->ctx_audio);
             ctx_omni->duplex_generated_tokens.clear();
             ctx_omni->duplex_rng.seed(ctx_omni->params->sampling.seed == LLAMA_DEFAULT_SEED
                                           ? std::random_device{}() : ctx_omni->params->sampling.seed);
             ctx_omni->current_turn_ended = true;
-            if (!ok) {
-                LOG_ERR("O5 FC: system prefill failed\n");
-                return false;
-            }
             ctx_omni->ctx_prefix_len = ctx_omni->n_past;
             ctx_omni->ctx_previous_tokens.clear();
             ctx_omni->ctx_previous_text.clear();
             ctx_omni->ctx_has_previous = false;
             ctx_omni->ctx_previous_content_length = 0;
-            print_with_timestamp("O5 FC: system prefill done (%zu segments, tools=%zu)\n",
-                                 ctx_omni->fc_system_segments.size(),
-                                 ctx_omni->fc_system_tools_block.size());
         } else if (ctx_omni->duplex_mode && ctx_omni->version == omni::OmniVersion::O5) {
             std::string suffix = assistant_prompt;
             while (!suffix.empty() && suffix.back() == '\n') suffix.pop_back();
@@ -15880,9 +15937,7 @@ static void duplex_session_prefill_worker_func(omni_context * ctx_omni) {
         }
         sess->pending_cv.notify_all();
 
-        bool ok = duplex_prefill(ctx_omni, pf.frame.aud_fname, pf.frame.img_fname,
-                                 (int)pf.frame_id, pf.frame.max_slice_nums, pf.frame.pcm,
-                                 pf.frame.image_bytes, pf.frame.decoded_image);
+        bool ok = omni_duplex_prefill(ctx_omni, pf.frame, (int)pf.frame_id);
         if (!sess->running.load()) {
             break;
         }

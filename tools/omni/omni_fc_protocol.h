@@ -180,6 +180,12 @@ public:
     StepOptions options() const;
     bool        can_end_session() const;
 
+    // A host interruption closes only speech. Preserve any open tool stream.
+    void interrupt_spoken_turn() {
+        state_.turn_open = false;
+        state_.turn_open_at_slot_start = false;
+    }
+
     void set_tolerate_listen_during_open_turn(bool enabled) {
         tolerate_listen_during_open_turn_ = enabled;
     }

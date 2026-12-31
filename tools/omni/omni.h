@@ -782,6 +782,7 @@ struct omni_context {
 
     bool use_python_token2wav = false;
     bool audio_retry_start = false; // Used synchronously on the T2W thread.
+    bool dump_duplex_media = true; // file-based clients retain WAV output
     audio_output_cb_t audio_output_cb = nullptr; // called by T2W threads when a chunk of audio is ready
     // O5 in-memory sessions: one completion per frame, including silent LISTEN units.
     // A negative frame id reports worker failure. No text/WAV debug files in this mode.
@@ -933,8 +934,16 @@ struct omni_context {
     struct FcSystemSegment {
         bool audio = false;
         std::string text;
-        std::string audio_path;
+        std::vector<uint8_t> wav;
     };
+    // Owned by the loaded model context. Only the static FC prefix survives reset.
+    struct FcPrefix {
+        size_t hash = 0;
+        std::string key;
+        std::vector<uint8_t> state;
+        int n_past = 0;
+        std::vector<int32_t> history;
+    } fc_prefix;
     std::vector<FcSystemSegment> fc_system_segments;
     std::string fc_system_tools_block;
     omni::fc::FcToolSchemas fc_tool_schemas;
@@ -1138,6 +1147,8 @@ struct OmniDuplexFrame {
     std::shared_ptr<const std::vector<uint8_t>> image_bytes;
     std::shared_ptr<const vision_image_u8> decoded_image;
 };
+
+bool omni_duplex_prefill(omni_context * ctx, const OmniDuplexFrame & frame, int index);
 
 struct OmniDuplexFrameResult {
     int64_t  user_seq = 0;
