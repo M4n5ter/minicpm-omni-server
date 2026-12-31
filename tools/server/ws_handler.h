@@ -5,6 +5,9 @@
 #include <vector>
 #include <functional>
 #include <mutex>
+#include <memory>
+
+struct ModelLease;
 
 struct omni_context;
 struct common_params;
@@ -27,7 +30,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                        llama_context * ctx,
                        omni_context *& shared_octx,  // server-owned, reused across sessions
                        std::mutex & octx_mutex,
-                       const std::string & temp_root = std::string());
+                       const std::string & temp_root,
+                       const std::function<std::shared_ptr<ModelLease>(std::string &)> & acquire);
 
 // ============================================================================
 // Helpers: base64 audio/JPEG → temp files

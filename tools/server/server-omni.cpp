@@ -16,7 +16,6 @@
 #include <queue>
 #include <condition_variable>
 #include <fstream>
-#include <memory>
 #include <string>
 #include <atomic>
 #include <chrono>
@@ -27,6 +26,8 @@
 #include <process.h>
 #else
 #include <unistd.h>
+#include <sys/file.h>
+#include <fcntl.h>
 #endif
 
 #include "httplib.h"
@@ -115,19 +116,118 @@ static bool ensure_omni_model_paths_from_llm(common_params & params) {
     return true;
 }
 
+// The lease covers setup, in-flight work and teardown. SSE keeps a copy in
+// the content provider, which runs after the original HTTP handler returns.
+struct ModelLease {
+    struct omni_server_state & owner;
+    explicit ModelLease(omni_server_state & server) : owner(server) {}
+    ~ModelLease();
+};
+
 struct omni_server_state {
-    explicit omni_server_state(std::string root) : temp_root(std::move(root)) {}
+    omni_server_state(std::string root, int idle) : temp_root(std::move(root)), idle_seconds(idle) {}
 
     omni_context * octx = nullptr;    // WS backend uses this as shared_octx
     std::mutex octx_mutex;            // protects omni_context lifecycle + prefill/decode entry
     SessionManager session_mgr;       // WS backend session management
     std::string temp_root;            // process-owned WS output root
+
+    const int idle_seconds;
+    std::mutex residency;
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point idle_since;
+    int users = 0;
+    bool exclusive = false;
+    int gpu_fd = -1;
+
+    void unlock_gpu() {
+#ifndef _WIN32
+        if (gpu_fd >= 0) {
+            close(gpu_fd);
+            gpu_fd = -1;
+        }
+#endif
+    }
+
+    std::string lock_gpu() {
+#ifndef _WIN32
+        const char * path = std::getenv("OMNI_GPU_LOCK");
+        if (!path || !*path) return {};
+        gpu_fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (gpu_fd < 0) return "gpu_lock_open_failed";
+        if (flock(gpu_fd, LOCK_EX | LOCK_NB) != 0) {
+            const bool busy = errno == EWOULDBLOCK;
+            unlock_gpu();
+            return busy ? "gpu_busy" : "gpu_lock_failed";
+        }
+#endif
+        return {};
+    }
+
+    std::shared_ptr<ModelLease> acquire(bool init, std::string & error) {
+        std::lock_guard<std::mutex> guard(residency);
+        if (exclusive || (init && users)) {
+            error = "model_busy";
+            return {};
+        }
+        if (init && !octx) {
+            error = lock_gpu();
+            if (!error.empty()) return {};
+        }
+        exclusive = init;
+        ++users;
+        return std::make_shared<ModelLease>(*this);
+    }
+
+    std::shared_ptr<ModelLease> http(httplib::Response & res, bool init = false) {
+        std::string error;
+        auto lease = acquire(init, error);
+        if (!lease) {
+            res_error(res, format_error_response(error, error));
+            res.status = 503;
+        }
+        return lease;
+    }
+
+    // No outstanding lease can access the pointer while it is being destroyed.
+    void unload() {
+        if (!octx) return;
+        omni_free(octx);
+        octx = nullptr;
+        const bool had_lock = gpu_fd >= 0;
+        unlock_gpu();
+        LOG_INF("omni: unloaded%s\n", had_lock ? ", GPU lock released" : "");
+    }
+
+    void expire_idle() {
+        if (idle_seconds <= 0) return;
+        std::unique_lock<std::mutex> guard(residency, std::try_to_lock);
+        if (guard && !users && octx && Clock::now()-idle_since >= std::chrono::seconds(idle_seconds)) {
+            LOG_INF("omni: idle deadline reached (%d seconds)\n", idle_seconds);
+            unload();
+        }
+    }
 };
+
+ModelLease::~ModelLease() {
+    std::lock_guard<std::mutex> guard(owner.residency);
+    if (--owner.users) return;
+    owner.exclusive = false;
+    if (!owner.octx) {
+        owner.unlock_gpu();
+    } else if (owner.idle_seconds == 0) {
+        owner.unload();
+    } else {
+        owner.idle_since = omni_server_state::Clock::now();
+        LOG_INF("omni: idle, sleep_idle_seconds=%d\n", owner.idle_seconds);
+    }
+}
 
 int main(int argc, char ** argv) {
     common_params params;
     // Omni listens on all interfaces unless overridden by the environment or CLI.
     params.hostname = "0.0.0.0";
+    params.sleep_idle_seconds = 300;
 
     common_init();
 
@@ -179,7 +279,7 @@ int main(int argc, char ** argv) {
         LOG_INF("Using explicit omni model paths from args\n");
     }
 
-    omni_server_state state(make_temp_root());
+    omni_server_state state(make_temp_root(), params.sleep_idle_seconds);
     {
         std::error_code temp_root_ec;
         std::filesystem::create_directories(state.temp_root, temp_root_ec);
@@ -314,6 +414,8 @@ int main(int argc, char ** argv) {
             return true;
         };
 
+        auto lease = state.http(res, true);
+        if (!lease) return;
         // Keep legacy HTTP aligned with /backend: the LLM path (-m) anchors the
         // fixed MiniCPM-o sub-model layout; request model_dir is ignored.
         if (!ensure_omni_model_paths_from_llm(params)) {
@@ -396,6 +498,8 @@ int main(int argc, char ** argv) {
 
     // POST /v1/stream/prefill
     svr.Post("/v1/stream/prefill", [&](const httplib::Request & req, httplib::Response & res) {
+        auto lease = state.http(res);
+        if (!lease) return;
         json data = json::parse(req.body);
 
         if (!data.contains("audio_path_prefix") || !data.at("audio_path_prefix").is_string()) {
@@ -437,6 +541,8 @@ int main(int argc, char ** argv) {
 
     // POST /v1/stream/decode (SSE)
     svr.Post("/v1/stream/decode", [&](const httplib::Request & req, httplib::Response & res) {
+        auto lease = state.http(res);
+        if (!lease) return;
         json data = json::parse(req.body);
 
         {
@@ -482,7 +588,7 @@ int main(int argc, char ** argv) {
         // after this handler returns, so [&] would leave debug_dir/round_idx
         // dangling. `state` lives in main() for the server lifetime.
         res.set_chunked_content_provider("text/event-stream",
-            [&state, debug_dir, round_idx](size_t, httplib::DataSink & sink) -> bool {
+            [&state, lease, debug_dir, round_idx](size_t, httplib::DataSink & sink) -> bool {
                 // reset state
                 {
                     std::lock_guard<std::mutex> lock(state.octx->text_mtx);
@@ -544,6 +650,8 @@ int main(int argc, char ** argv) {
     // POST /v1/stream/break — cooperative interruption for the legacy HTTP
     // duplex clients (the O45 demo's worker calls this on stop/disconnect).
     svr.Post("/v1/stream/break", [&](const httplib::Request &, httplib::Response & res) {
+        auto lease = state.http(res);
+        if (!lease) return;
         {
             std::lock_guard<std::mutex> lock(state.octx_mutex);
             if (state.octx == nullptr) {
@@ -557,6 +665,8 @@ int main(int argc, char ** argv) {
 
     // POST /v1/stream/update_session_config
     svr.Post("/v1/stream/update_session_config", [&](const httplib::Request & req, httplib::Response & res) {
+        auto lease = state.http(res);
+        if (!lease) return;
         json data = json::parse(req.body);
         int media_type = data.value("media_type", -1);
 
@@ -596,7 +706,8 @@ int main(int argc, char ** argv) {
     svr.WebSocket("/backend", [&](const httplib::Request &, httplib::ws::WebSocket & ws) {
         handle_ws_backend(ws, state.session_mgr, params,
                           /*model*/nullptr, /*ctx*/nullptr,
-                          state.octx, state.octx_mutex, state.temp_root);
+                          state.octx, state.octx_mutex, state.temp_root,
+                          [&](std::string & error) { return state.acquire(true, error); });
     });
 
     svr.Post("/sessions/:session_id/close", [&](const httplib::Request & req, httplib::Response & res) {
@@ -661,6 +772,7 @@ int main(int argc, char ** argv) {
                 svr.stop();
                 return;
             }
+            state.expire_idle();
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     });
@@ -677,13 +789,7 @@ int main(int argc, char ** argv) {
 
     // cleanup
     state.session_mgr.shutdown();
-    {
-        std::lock_guard<std::mutex> lock(state.octx_mutex);
-        if (state.octx) {
-            omni_free(state.octx);
-            state.octx = nullptr;
-        }
-    }
+    state.unload();
     {
         std::error_code temp_cleanup_ec;
         std::filesystem::remove_all(state.temp_root, temp_cleanup_ec);

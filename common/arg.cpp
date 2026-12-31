@@ -475,6 +475,8 @@ void common_params_handle_models(common_params & params, llama_example curr_ex) 
 static bool common_params_parse_ex(int argc, char ** argv, common_params_context & ctx_arg) {
     common_params & params = ctx_arg.params;
 
+    const bool immediate_unload = params.sleep_idle_seconds >= 0; // standalone omni server
+
     // setup log directly from params.verbosity: see tools/cli/cli.cpp
     common_log_set_verbosity_thold(params.verbosity);
 
@@ -609,6 +611,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         if (preset_has_hf_repo) {
             params.model.hf_repo = preset_hf_repo;
         }
+    }
+
+    if (!immediate_unload && params.sleep_idle_seconds == 0) {
+        throw std::invalid_argument("this server requires a positive sleep timeout or -1");
     }
 
     postprocess_cpu_params(params.cpuparams,       nullptr);
@@ -3388,8 +3394,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--sleep-idle-seconds"}, "SECONDS",
         string_format("number of seconds of idleness after which the server will sleep (default: %d; -1 = disabled)", params.sleep_idle_seconds),
         [](common_params & params, int value) {
-            if (value == 0 || value < -1) {
-                throw std::invalid_argument("invalid value: cannot be 0 or less than -1");
+            if (value < -1) {
+                throw std::invalid_argument("sleep timeout must be at least -1");
             }
             params.sleep_idle_seconds = value;
         }

@@ -116,6 +116,14 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DLLAMA_BUILD_TEST
 cmake --build build --target llama-omni-server -j
 ```
 
+## Idle unloading and the local launcher
+
+On macOS, use `./start.command` after the build above. It expects the LCO weights at `../models/minicpm-o-5_5-gguf/weights` and shares the local GPU lock at `../strata/gpu.lock`. The executable and this launcher run independently of the optional [Mac audio client](tools/omni/mac-duplex/README.md). API callers only need the server.
+
+The default `--sleep-idle-seconds 300` starts counting after the last session finishes. A connected, initialized session stays loaded through silence. An unopened session, health probes and an uninitialized socket do not keep weights resident. Use `./start.command --sleep-idle-seconds 0` to unload at release, or `-1` to retain a warm model until shutdown. For legacy HTTP streaming the timer applies between requests, including completion of streamed responses. After idle unload, HTTP clients must initialize again.
+
+The process keeps listening while the model sleeps. The next WebSocket `session.init` acquires the lock and loads a fresh model. Wait for `session.created` before sending input. The first FC session after unload rebuilds its static header cache. A POSIX binary launched directly uses the shared lock when `OMNI_GPU_LOCK` specifies a file. If another owner holds the lock, the new session closes with `gpu_busy`. The listener remains available.
+
 ## Run
 
 Point `-m` at the MiniCPM-o 5.5 GGUF model (or LES-repacked LCO GGUF). Sibling component directories (`audio/`, `vision/`, `tts/`, `token2wav-gguf/`) are resolved automatically from the model directory.

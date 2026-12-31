@@ -1770,7 +1770,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                         llama_context * ctx,
                         omni_context *& shared_octx,
                         std::mutex & octx_mutex,
-                        const std::string & temp_root) {
+                        const std::string & temp_root,
+                        const std::function<std::shared_ptr<ModelLease>(std::string &)> & acquire) {
     const std::string temp_dir = temp_root.empty()
         ? (fs::temp_directory_path() / "omni_ws").string()
         : temp_root;
@@ -1900,6 +1901,12 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
         }
     }
 
+    std::string admission_error;
+    auto lease = acquire(admission_error);
+    if (!lease) {
+        fail_fast(session_id, admission_error);
+        return;
+    }
     const int session_max_slice = session_max_slice_nums(parsed_init);
     send_state->set_session_id(session_id);
     // Shared handle for liveness heartbeats (callbacks may outlive the handler).

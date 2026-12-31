@@ -1,0 +1,10 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/../../.."
+mkdir -p build/duplex
+nodebin=$(node -p 'process.execPath')
+clang++ -O3 -std=c++17 -bundle -undefined dynamic_lookup \
+  -I"$(dirname "$nodebin")/../include/node" -Ivendor/miniaudio \
+  -x objective-c++ -fobjc-arc tools/omni/mac-duplex/audio.cpp \
+  -framework AVFoundation -framework Foundation -framework AudioToolbox \
+  -framework CoreAudio -framework CoreFoundation -o build/duplex/audio.node
