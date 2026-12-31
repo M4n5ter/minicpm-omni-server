@@ -1865,8 +1865,8 @@ static void vision_alloc_compute_meta(vision_ctx & ctx_vision) {
         LOG_INF("%s: O5 vision flash attention: %s\n", __func__, ctx_vision.flash_attn ? "on" : "off");
     }
 
-    // Reserve compute buffers with a representative worst-case packed plan
-    // (overview + 9 slices, o4.5 mixed lengths to cover the padded resampler).
+    // O5 duplex normally streams one overview. ggml_backend_sched_alloc_graph
+    // grows this reservation on demand for larger packed inputs.
     auto make_warmup_plan = [&]() {
         vision_image_plan plan;
         auto add = [&](int nx, int ny) {
@@ -1892,7 +1892,7 @@ static void vision_alloc_compute_meta(vision_ctx & ctx_vision) {
         };
         if (ctx_vision.model_type() == MiniCPM_o_5) {
             add(448, 448);
-            for (int i = 0; i < 9; i++) add(448, 448);
+            return plan;
         } else {
             add(448, 448); // 32x32 patches (1024)
             for (int i = 0; i < 9; i++) add(518, 392); // 37x28 patches (1036)

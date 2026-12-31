@@ -99,14 +99,24 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
         LLM_TENSOR_FFN_GATE_UP_EXPS, LLM_TENSOR_FFN_GATE_EXPS,
         LLM_TENSOR_FFN_UP_EXPS,      LLM_TENSOR_FFN_DOWN_EXPS,
     };
-    // family -> (bytes_per_expert -> 层号升序)
-    std::map<size_t, std::vector<int>> groups[4];
+    // A prefill id selects the same slot in all projections. With mixed
+    // quantization, grouping each family independently shifts those offsets.
+    const char * zero_copy = std::getenv("OMNI_P_ZEROCOPY");
+    const bool zc_view = zero_copy && *zero_copy && *zero_copy != '0' && pf_layers == 1 && dec_enabled;
+    using layer_layout = std::array<size_t, 4>;
+    std::map<layer_layout, std::vector<int>> groups[4];
     for (int il = 0; il < (int) n_layer; ++il) {
+        layer_layout layout{};
         for (int fi = 0; fi < 4; ++fi) {
-            const auto * e = moe_experts_entry(tn(fam_ids[fi], "weight", il).str().c_str());
-            if (e) {
-                groups[fi][e->bytes_per_expert].push_back(il);
+            if (const auto * e = moe_experts_entry(tn(fam_ids[fi], "weight", il).str().c_str())) {
+                layout[fi] = e->bytes_per_expert;
             }
+        }
+        for (int fi = 0; fi < 4; ++fi) {
+            if (!layout[fi]) continue;
+            layer_layout key{};
+            key[fi] = layout[fi];
+            groups[fi][zc_view ? layout : key].push_back(il);
         }
     }
     // 组长（真正分配内存的那一层）-> 分配的 slot 数。非组长按 prefill 容量建，
@@ -351,7 +361,7 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
                     throw std::runtime_error(format(
                         "MoE base '%s' has no usable experts entry", ggml_get_name(base)));
                 }
-                if (e->bytes_per_expert != kv.first) {
+                if (e->bytes_per_expert != kv.first[fi]) {
                     throw std::runtime_error(format(
                         "MoE group for '%s' has inconsistent expert bytes", ggml_get_name(base)));
                 }
@@ -369,10 +379,6 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
 
                 // Prefill view for each layer in the group (optional zero-copy
                 // full-group view via OMNI_P_ZEROCOPY).
-                static const bool zero_copy_prefill = [] {
-                    const char * z = std::getenv("OMNI_P_ZEROCOPY");
-                    return z && *z && *z != '0';
-                }();
                 int64_t group_total = 0;
                 for (int il : members) {
                     group_total += width_of(il);
@@ -383,7 +389,6 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
                     if (j == 0) {
                         ggml_set_name(base, (orig + ".base").c_str());
                     }
-                    const bool zc_view = zero_copy_prefill && pf_layers == 1 && dec_enabled;
                     const int64_t seg = zc_view ? 0 : (int64_t) (j % (size_t) pf_layers) * pf_width;
                     const int64_t view_w = zc_view ? (prefill_cap + group_total) : pf_width;
                     L.*fams[fi].pf = ml.window_expert_slot_tensor(

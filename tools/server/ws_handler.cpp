@@ -1051,7 +1051,7 @@ static omni_context * create_session_octx(common_params & params, const ParsedSe
                                           llama_model * model, llama_context * ctx,
                                           omni_context *& shared_octx,
                                           const std::string & output_dir) {
-    int media_type = 2; // omni
+    const int media_type = init.mode == "full_duplex" && !init.fc_duplex && init.input_mode == "audio" ? 1 : 2;
     bool duplex_mode = (init.mode == "full_duplex");
     bool use_tts = init.use_tts;
     const bool fc_mode = init.fc_duplex;
@@ -1068,6 +1068,37 @@ static omni_context * create_session_octx(common_params & params, const ParsedSe
 
     // Reuse the server-owned context if it matches this session's mode (avoids
     // reloading the model); otherwise tear it down and build a fresh one.
+    // Switch only the optional vision encoder between idle O5 sessions.
+    if (shared_octx && shared_octx->version == omni::OmniVersion::O5 &&
+        duplex_mode && shared_octx->duplex_mode && !fc_mode && !shared_octx->fc_mode &&
+        shared_octx->use_tts == use_tts && shared_octx->media_type != media_type &&
+        p.vision_coreml_model_path.empty() && p.vision_trt_engine_path.empty()) {
+        stop_reusable_octx_threads(shared_octx);
+        if (media_type == 2) {
+            const vision_context_params vp{std::getenv("OMNI_VISION_CPU") == nullptr,
+                                           GGML_LOG_LEVEL_INFO, nullptr, 0};
+            auto * w = vision_weights_load(p.vpm_model.c_str(), vp);
+            if (!w) return nullptr;
+            if (vision_weights_n_mmproj_embd(w) != llama_model_n_embd(shared_octx->model)) {
+                vision_weights_free(w);
+                LOG_ERR("duplex: incompatible vision encoder\n");
+                return nullptr;
+            }
+            auto * v = vision_init_from_weights(w, vp, true);
+            if (!v) return nullptr;
+            if (!p.vpm_preprocess.empty()) {
+                auto opts = vision_get_preprocess_options(v);
+                opts.device = p.vpm_preprocess != "cpu";
+                vision_set_preprocess_options(v, &opts);
+            }
+            shared_octx->ctx_vision = v;
+        } else {
+            vision_free(shared_octx->ctx_vision);
+            shared_octx->ctx_vision = nullptr;
+            if (shared_octx->shared_models) shared_octx->shared_models->vpm.reset();
+        }
+        shared_octx->media_type = media_type;
+    }
     if (shared_octx && shared_octx->media_type == media_type
         && shared_octx->duplex_mode == duplex_mode && shared_octx->use_tts == use_tts
         && shared_octx->fc_mode == fc_mode) {
@@ -1088,11 +1119,16 @@ static omni_context * create_session_octx(common_params & params, const ParsedSe
         shared_octx = nullptr;
     }
 
+    // Skip vision weights only during audio-only initialization. The server
+    // retains p, including any explicit VPM path, across mode switches.
+    std::string vision_path;
+    if (media_type == 1) vision_path.swap(p.vpm_model);
     omni_context * octx = omni_init(&p, media_type, use_tts, p.tts_bin_dir, /*tts_gpu_layers*/99,
                                      /*token2wav_device*/"gpu:0", duplex_mode,
                                      model, ctx, output_dir,
                                      /*version_request*/ omni::OmniVersion::Auto,
                                      /*fc_mode*/ fc_mode);
+    if (media_type == 1) vision_path.swap(p.vpm_model);
     if (!octx) {
         LOG_ERR("create_session_octx: omni_init failed\n");
         return nullptr;
@@ -2005,6 +2041,10 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             return;
         }
         std::lock_guard<std::mutex> lock(octx_mutex);
+        if (octx->media_type == 1 && octx->duplex_mode) {
+            octx->audio_voice_clone_prompt = octx->omni_voice_clone_prompt;
+            octx->audio_assistant_prompt = octx->omni_assistant_prompt;
+        }
         if (!stream_prefill(octx, voice_wav, /*img*/"", /*index*/0)) {
             LOG_ERR("WS /backend: voice prefill failed\n");
             if (!voice_wav.empty()) fs::remove(voice_wav);
@@ -2311,6 +2351,10 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
         auto parsed_input = parse_input_append(msg);
         if (!parsed_input.ok) {
             fail_fast(session_id, "invalid_input");
+            return;
+        }
+        if (octx->media_type == 1 && !parsed_input.video_frames_b64.empty()) {
+            fail_fast(session_id, "video_in_audio_session");
             return;
         }
 
